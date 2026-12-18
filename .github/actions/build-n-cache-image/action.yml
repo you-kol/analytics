@@ -45,20 +45,20 @@ runs:
     using: 'composite'
     steps:
         - name: Checkout
-          uses: actions/checkout@v4
+          uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
         - name: Set up Docker Buildx
-          uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3
+          uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
         - name: Set up QEMU
-          uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3
+          uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
         - name: Set up Depot CLI
-          uses: depot/setup-action@b0b1ea4f69e92ebf5dea3f8713a1b0c37b2126a5 # v1
+          uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
 
         - name: Configure AWS credentials
           if: ${{ inputs.push-image == 'true' }}
-          uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502 # v4
+          uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
           with:
               aws-access-key-id: ${{ inputs.aws-access-key }}
               aws-secret-access-key: ${{ inputs.aws-access-secret }}
@@ -66,7 +66,7 @@ runs:
 
         - name: Login to DockerHub
           if: ${{ inputs.push-image == 'true' }}
-          uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3
+          uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
           with:
               username: ${{ inputs.dockerhub-username }}
               password: ${{ inputs.dockerhub-password }}
@@ -74,7 +74,7 @@ runs:
         - name: Login to Amazon ECR
           if: ${{ inputs.push-image == 'true' }}
           id: aws-ecr
-          uses: aws-actions/amazon-ecr-login@062b18b96a7aff071d4dc91bc00c4c1a7945b076 # v2
+          uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
 
         - name: Emit image tag
           id: emit
@@ -91,7 +91,7 @@ runs:
 
         - name: Build image
           id: build
-          uses: depot/build-push-action@636daae76684e38c301daa0c5eca1c095b24e780 # v1
+          uses: depot/build-push-action@0f27be7c41d76663a98518dfe68f1c46582242c4 # v1.19.0
           with:
               context: .
               buildx-fallback: false # buildx is so slow it's better to just fail

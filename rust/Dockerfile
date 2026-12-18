@@ -1,6 +1,7 @@
 # Taken from: https://depot.dev/docs/container-builds/how-to-guides/optimal-dockerfiles/rust-dockerfile
 FROM rust:1.88 AS base
-RUN cargo install --locked cargo-chef sccache
+# Keep the build tools compatible with Rust 1.88. Newer sccache releases need 1.91.
+RUN cargo install --locked cargo-chef@0.1.78 sccache@0.17.0
 ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/sccache
 
 FROM base AS planner

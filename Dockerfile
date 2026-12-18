@@ -8,6 +8,7 @@
 #
 # The stages are used to:
 #
+# - apt-keys: verify third-party APT keys once for both installation stages
 # - frontend-build: build the frontend (static assets)
 # - plugin-server-build: build plugin-server (Node.js app) & fetch its runtime dependencies
 # - posthog-build: fetch PostHog (Django app) dependencies & build Django collectstatic
@@ -21,7 +22,10 @@
 #
 # ---------------------------------------------------------
 #
-FROM node:22.17.1-bookworm-slim AS frontend-build
+FROM node:22.17.1-bookworm-slim@sha256:2fa754a9ba4d7adbd2a51d182eaabbe355c82b673624035a38c0d42b08724854 AS node-runtime
+
+FROM node-runtime AS frontend-build
+ENV npm_config_network_concurrency=8 npm_config_fetch_retries=4
 WORKDIR /code
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 
@@ -34,7 +38,6 @@ COPY common/hogvm/typescript/ common/hogvm/typescript/
 COPY common/esbuilder/ common/esbuilder/
 COPY common/tailwind/ common/tailwind/
 COPY products/ products/
-COPY ee/frontend/ ee/frontend/
 RUN --mount=type=cache,id=pnpm,target=/tmp/pnpm-store-v23 \
     corepack enable && pnpm --version && \
     pnpm --filter=@posthog/frontend... install --frozen-lockfile --store-dir /tmp/pnpm-store-v23
@@ -48,20 +51,31 @@ RUN cp frontend/node_modules/@posthog/rrweb/dist/image-bitmap-data-url-worker-*.
 #
 # ---------------------------------------------------------
 #
+FROM debian:bookworm-slim AS download-tools
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends ca-certificates curl brotli && \
+    rm -rf /var/lib/apt/lists/*
+
+# Verify complete files before APT uses them. Review the digests when the vendors rotate keys.
+FROM download-tools AS apt-keys
+RUN curl -fsSL --retry 4 --retry-all-errors --connect-timeout 10 --max-time 60 \
+        -o /confluent-clients.asc https://packages.confluent.io/clients/deb/archive.key && \
+    echo "b569e9d80bc08b65d342491f8b94e47eb7032701ce17b091f212e1072672a4d5  /confluent-clients.asc" | sha256sum -c - && \
+    echo "deb [signed-by=/etc/apt/keyrings/confluent-clients.asc] https://packages.confluent.io/clients/deb/ bookworm main" > /confluent-clients.list
+RUN curl -fsSL --retry 4 --retry-all-errors --connect-timeout 10 --max-time 60 \
+        -o /microsoft.asc https://packages.microsoft.com/keys/microsoft.asc && \
+    echo "2fa9c05d591a1582a9aba276272478c262e95ad00acf60eaee1644d93941e3c6  /microsoft.asc" | sha256sum -c -
+
 FROM ghcr.io/posthog/rust-node-container:bookworm_rust_1.88-node_22.17.1 AS plugin-server-build
 
 # Compile and install system dependencies
 # Add Confluent's client repository for librdkafka 2.10.1
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+COPY --from=apt-keys --chmod=0644 /confluent-clients.asc /etc/apt/keyrings/confluent-clients.asc
+COPY --from=apt-keys --chmod=0644 /confluent-clients.list /etc/apt/sources.list.d/confluent-clients.list
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
     "wget" \
     "gnupg" \
-    && \
-    mkdir -p /etc/apt/keyrings && \
-    wget -qO - https://packages.confluent.io/clients/deb/archive.key | gpg --dearmor -o /etc/apt/keyrings/confluent-clients.gpg && \
-    echo "deb [signed-by=/etc/apt/keyrings/confluent-clients.gpg] https://packages.confluent.io/clients/deb/ bookworm main" > /etc/apt/sources.list.d/confluent-clients.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
     "make" \
     "g++" \
     "gcc" \
@@ -69,8 +83,8 @@ RUN apt-get update && \
     "librdkafka1=2.10.1-1.cflt~deb12" \
     "librdkafka++1=2.10.1-1.cflt~deb12" \
     "librdkafka-dev=2.10.1-1.cflt~deb12" \
-    "libssl-dev=3.0.17-1~deb12u2" \
-    "libssl3=3.0.17-1~deb12u2" \
+    "libssl-dev=3.0.*" \
+    "libssl3=3.0.*" \
     "zlib1g-dev" \
     && \
     rm -rf /var/lib/apt/lists/*
@@ -88,6 +102,7 @@ SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 
 # Use system librdkafka from Confluent (2.10.1) instead of bundled version
 ENV BUILD_LIBRDKAFKA=0
+ENV npm_config_network_concurrency=8 npm_config_fetch_retries=4
 
 # Compile and install Node.js dependencies.
 # NOTE: we don't actually use the plugin-transpiler with the plugin-server, it's just here for the build.
@@ -129,8 +144,8 @@ SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 # We install those dependencies on a custom folder that we will
 # then copy to the last image.
 COPY pyproject.toml uv.lock ./
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
     "build-essential" \
     "git" \
     "libpq-dev" \
@@ -153,31 +168,36 @@ COPY common/esbuilder common/esbuilder
 COPY common/hogvm common/hogvm/
 COPY posthog posthog/
 COPY products/ products/
-COPY ee ee/
 COPY --from=frontend-build /code/frontend/dist /code/frontend/dist
-RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 STATIC_COLLECTION=1 DATABASE_URL='postgres:///' REDIS_URL='redis:///' python manage.py collectstatic --noinput
+# Asset packaging only. Discover the same static roots without initializing
+# database models, which import Enterprise modules absent from this FOSS tree.
+RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 STATIC_COLLECTION=1 DATABASE_URL='postgres:///' REDIS_URL='redis:///' \
+    DJANGO_SETTINGS_MODULE=posthog.settings python - collectstatic --noinput <<'PY'
+from pathlib import Path
+
+from django.apps import AppConfig
+from django.conf import settings
+from django.core.management import execute_from_command_line
+
+roots = [Path(AppConfig.create(app).path) / "static" for app in settings.INSTALLED_APPS]
+settings.STATICFILES_DIRS = [*settings.STATICFILES_DIRS, *(root for root in roots if root.is_dir())]
+settings.INSTALLED_APPS = ["django.contrib.staticfiles"]
+execute_from_command_line()
+PY
+RUN test -s /code/staticfiles/staticfiles.json
 
 
 
 #
 # ---------------------------------------------------------
 #
-FROM debian:bookworm-slim AS fetch-geoip-db
+FROM download-tools AS fetch-geoip-db
 WORKDIR /code
-SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
-
-# Fetch the GeoLite2-City database that will be used for IP geolocation within Django.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    "ca-certificates" \
-    "curl" \
-    "brotli" \
-    && \
-    rm -rf /var/lib/apt/lists/* && \
-    mkdir share && \
-    ( curl -s -L "https://mmdbcdn.posthog.net/" --http1.1 | brotli --decompress --output=./share/GeoLite2-City.mmdb ) && \
-    chmod -R 755 ./share/GeoLite2-City.mmdb
-
+RUN mkdir share && \
+    curl -fsSL --retry 4 --retry-all-errors --connect-timeout 10 --max-time 180 \
+        --http1.1 -o /tmp/GeoLite2-City.br https://mmdbcdn.posthog.net/ && \
+    brotli --decompress /tmp/GeoLite2-City.br --output=./share/GeoLite2-City.mmdb && \
+    chmod 755 ./share/GeoLite2-City.mmdb
 
 #
 # ---------------------------------------------------------
@@ -186,21 +206,17 @@ RUN apt-get update && \
 FROM unit:1.33.0-python3.11
 WORKDIR /code
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONUNBUFFERED=1
 
 # Install OS runtime dependencies.
 # Note: please add in this stage runtime dependences only!
 # Add Confluent's client repository for librdkafka runtime
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+COPY --from=apt-keys --chmod=0644 /confluent-clients.asc /etc/apt/keyrings/confluent-clients.asc
+COPY --from=apt-keys --chmod=0644 /confluent-clients.list /etc/apt/sources.list.d/confluent-clients.list
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
     "wget" \
     "gnupg" \
-    && \
-    mkdir -p /etc/apt/keyrings && \
-    wget -qO - https://packages.confluent.io/clients/deb/archive.key | gpg --dearmor -o /etc/apt/keyrings/confluent-clients.gpg && \
-    echo "deb [signed-by=/etc/apt/keyrings/confluent-clients.gpg] https://packages.confluent.io/clients/deb/ bookworm main" > /etc/apt/sources.list.d/confluent-clients.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
     "chromium" \
     "chromium-driver" \
     "libpq-dev" \
@@ -208,62 +224,34 @@ RUN apt-get update && \
     "libxmlsec1-dev" \
     "libxml2" \
     "gettext-base" \
-    "ffmpeg=7:5.1.7-0+deb12u1" \
+    "ffmpeg=7:5.1.*" \
     "librdkafka1=2.10.1-1.cflt~deb12" \
     "librdkafka++1=2.10.1-1.cflt~deb12" \
-    "libssl-dev=3.0.17-1~deb12u2" \
-    "libssl3=3.0.17-1~deb12u2" \
+    "libssl-dev=3.0.*" \
+    "libssl3=3.0.*" \
     && \
     rm -rf /var/lib/apt/lists/*
 
 # Install MS SQL dependencies
-RUN curl https://packages.microsoft.com/keys/microsoft.asc | tee /etc/apt/trusted.gpg.d/microsoft.asc && \
-    curl https://packages.microsoft.com/config/debian/11/prod.list | tee /etc/apt/sources.list.d/mssql-release.list && \
-    apt-get update && \
-    ACCEPT_EULA=Y apt-get install -y msodbcsql18 && \
+COPY --from=apt-keys --chmod=0644 /microsoft.asc /etc/apt/keyrings/microsoft.asc
+RUN echo "deb [arch=amd64,armhf,arm64 signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/debian/11/prod bullseye main" > /etc/apt/sources.list.d/mssql-release.list && \
+    apt-get -o Acquire::Retries=4 update && \
+    ACCEPT_EULA=Y apt-get -o Acquire::Retries=4 install -y msodbcsql18 && \
     rm -rf /var/lib/apt/lists/*
 
-# Install Node.js 22.17.1 with architecture detection and verification
-ENV NODE_VERSION 22.17.1
-
-RUN ARCH= && dpkgArch="$(dpkg --print-architecture)" \
-  && case "${dpkgArch##*-}" in \
-    amd64) ARCH='x64';; \
-    ppc64el) ARCH='ppc64le';; \
-    s390x) ARCH='s390x';; \
-    arm64) ARCH='arm64';; \
-    armhf) ARCH='armv7l';; \
-    i386) ARCH='x86';; \
-    *) echo "unsupported architecture"; exit 1 ;; \
-  esac \
-  && export GNUPGHOME="$(mktemp -d)" \
-  && set -ex \
-  && for key in \
-    5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 \
-    C0D6248439F1D5604AAFFB4021D900FFDB233756 \
-    DD792F5973C6DE52C432CBDAC77ABFA00DDBF2B7 \
-    CC68F5A3106FF448322E48ED27F5E38D5B0A215F \
-    8FCCA13FEF1D0C2E91008E09770F7A9A5AE15600 \
-    890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4 \
-    C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C \
-    108F52B48DB57BB0CC439B2997B01419BD92F80A \
-    A363A499291CBBC940DD62E41F10027AF002F8B0 \
-  ; do \
-      { gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$key" && gpg --batch --fingerprint "$key"; } || \
-      { gpg --batch --keyserver keyserver.ubuntu.com --recv-keys "$key" && gpg --batch --fingerprint "$key"; } ; \
-  done \
-  && curl -fsSLO --compressed "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$ARCH.tar.xz" \
-  && curl -fsSLO --compressed "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt.asc" \
-  && gpg --batch --decrypt --output SHASUMS256.txt SHASUMS256.txt.asc \
-  && gpgconf --kill all \
-  && rm -rf "$GNUPGHOME" \
-  && grep " node-v$NODE_VERSION-linux-$ARCH.tar.xz\$" SHASUMS256.txt | sha256sum -c - \
-  && tar -xJf "node-v$NODE_VERSION-linux-$ARCH.tar.xz" -C /usr/local --strip-components=1 --no-same-owner \
-  && rm "node-v$NODE_VERSION-linux-$ARCH.tar.xz" SHASUMS256.txt.asc SHASUMS256.txt \
-  && ln -s /usr/local/bin/node /usr/local/bin/nodejs \
-  && node --version \
-  && npm --version \
-  && rm -rf /tmp/*
+# Use the pristine, digest-pinned Node stage so runtime installation needs no live keyservers.
+ENV NODE_VERSION=22.17.1
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-runtime /usr/local/include/node/ /usr/local/include/node/
+COPY --from=node-runtime /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+RUN ln -s /usr/local/bin/node /usr/local/bin/nodejs \
+    && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
+    && test "$(node --version)" = "v$NODE_VERSION" \
+    && npm --version \
+    && npx --version \
+    && corepack --version
 
 # Install and use a non-root user.
 RUN groupadd -g 1000 posthog && \
@@ -318,7 +306,6 @@ COPY --chown=posthog:posthog gunicorn.config.py ./
 COPY --chown=posthog:posthog ./bin ./bin/
 COPY --chown=posthog:posthog manage.py manage.py
 COPY --chown=posthog:posthog posthog posthog/
-COPY --chown=posthog:posthog ee ee/
 COPY --chown=posthog:posthog common/hogvm common/hogvm/
 COPY --chown=posthog:posthog dags dags/
 COPY --chown=posthog:posthog products products/

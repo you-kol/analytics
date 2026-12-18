@@ -17,7 +17,7 @@ jobs:
   build:
     runs-on: self-hosted
     concurrency:
-      group: build-develop-${{ github.ref }}
+      group: build-develop-${{ github.ref }}-${{ matrix.id }}
       cancel-in-progress: true
 
     strategy:

@@ -8,6 +8,7 @@
 #
 # The stages are used to:
 #
+# - apt-keys: verify third-party APT keys once for both installation stages
 # - frontend-build: build the frontend (static assets)
 # - plugin-server-build: build plugin-server (Node.js app) & fetch its runtime dependencies
 # - posthog-build: fetch PostHog (Django app) dependencies & build Django collectstatic
@@ -50,20 +51,31 @@ RUN cp frontend/node_modules/@posthog/rrweb/dist/image-bitmap-data-url-worker-*.
 #
 # ---------------------------------------------------------
 #
+FROM debian:bookworm-slim AS download-tools
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends ca-certificates curl brotli && \
+    rm -rf /var/lib/apt/lists/*
+
+# Verify complete files before APT uses them. Review the digests when the vendors rotate keys.
+FROM download-tools AS apt-keys
+RUN curl -fsSL --retry 4 --retry-all-errors --connect-timeout 10 --max-time 60 \
+        -o /confluent-clients.asc https://packages.confluent.io/clients/deb/archive.key && \
+    echo "b569e9d80bc08b65d342491f8b94e47eb7032701ce17b091f212e1072672a4d5  /confluent-clients.asc" | sha256sum -c - && \
+    echo "deb [signed-by=/etc/apt/keyrings/confluent-clients.asc] https://packages.confluent.io/clients/deb/ bookworm main" > /confluent-clients.list
+RUN curl -fsSL --retry 4 --retry-all-errors --connect-timeout 10 --max-time 60 \
+        -o /microsoft.asc https://packages.microsoft.com/keys/microsoft.asc && \
+    echo "2fa9c05d591a1582a9aba276272478c262e95ad00acf60eaee1644d93941e3c6  /microsoft.asc" | sha256sum -c -
+
 FROM ghcr.io/posthog/rust-node-container:bookworm_rust_1.88-node_22.17.1 AS plugin-server-build
 
 # Compile and install system dependencies
 # Add Confluent's client repository for librdkafka 2.10.1
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+COPY --from=apt-keys --chmod=0644 /confluent-clients.asc /etc/apt/keyrings/confluent-clients.asc
+COPY --from=apt-keys --chmod=0644 /confluent-clients.list /etc/apt/sources.list.d/confluent-clients.list
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
     "wget" \
     "gnupg" \
-    && \
-    mkdir -p /etc/apt/keyrings && \
-    wget -qO - https://packages.confluent.io/clients/deb/archive.key | gpg --dearmor -o /etc/apt/keyrings/confluent-clients.gpg && \
-    echo "deb [signed-by=/etc/apt/keyrings/confluent-clients.gpg] https://packages.confluent.io/clients/deb/ bookworm main" > /etc/apt/sources.list.d/confluent-clients.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
     "make" \
     "g++" \
     "gcc" \
@@ -132,8 +144,8 @@ SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 # We install those dependencies on a custom folder that we will
 # then copy to the last image.
 COPY pyproject.toml uv.lock ./
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
     "build-essential" \
     "git" \
     "libpq-dev" \
@@ -164,22 +176,13 @@ RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 STATIC_COLLECTION=1 DATABASE_URL='postgr
 #
 # ---------------------------------------------------------
 #
-FROM debian:bookworm-slim AS fetch-geoip-db
+FROM download-tools AS fetch-geoip-db
 WORKDIR /code
-SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
-
-# Fetch the GeoLite2-City database that will be used for IP geolocation within Django.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    "ca-certificates" \
-    "curl" \
-    "brotli" \
-    && \
-    rm -rf /var/lib/apt/lists/* && \
-    mkdir share && \
-    ( curl -s -L "https://mmdbcdn.posthog.net/" --http1.1 | brotli --decompress --output=./share/GeoLite2-City.mmdb ) && \
-    chmod -R 755 ./share/GeoLite2-City.mmdb
-
+RUN mkdir share && \
+    curl -fsSL --retry 4 --retry-all-errors --connect-timeout 10 --max-time 180 \
+        --http1.1 -o /tmp/GeoLite2-City.br https://mmdbcdn.posthog.net/ && \
+    brotli --decompress /tmp/GeoLite2-City.br --output=./share/GeoLite2-City.mmdb && \
+    chmod 755 ./share/GeoLite2-City.mmdb
 
 #
 # ---------------------------------------------------------
@@ -188,21 +191,17 @@ RUN apt-get update && \
 FROM unit:1.33.0-python3.11
 WORKDIR /code
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONUNBUFFERED=1
 
 # Install OS runtime dependencies.
 # Note: please add in this stage runtime dependences only!
 # Add Confluent's client repository for librdkafka runtime
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+COPY --from=apt-keys --chmod=0644 /confluent-clients.asc /etc/apt/keyrings/confluent-clients.asc
+COPY --from=apt-keys --chmod=0644 /confluent-clients.list /etc/apt/sources.list.d/confluent-clients.list
+RUN apt-get -o Acquire::Retries=4 update && \
+    apt-get -o Acquire::Retries=4 install -y --no-install-recommends \
     "wget" \
     "gnupg" \
-    && \
-    mkdir -p /etc/apt/keyrings && \
-    wget -qO - https://packages.confluent.io/clients/deb/archive.key | gpg --dearmor -o /etc/apt/keyrings/confluent-clients.gpg && \
-    echo "deb [signed-by=/etc/apt/keyrings/confluent-clients.gpg] https://packages.confluent.io/clients/deb/ bookworm main" > /etc/apt/sources.list.d/confluent-clients.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
     "chromium" \
     "chromium-driver" \
     "libpq-dev" \
@@ -219,10 +218,10 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Install MS SQL dependencies
-RUN curl https://packages.microsoft.com/keys/microsoft.asc | tee /etc/apt/trusted.gpg.d/microsoft.asc && \
-    curl https://packages.microsoft.com/config/debian/11/prod.list | tee /etc/apt/sources.list.d/mssql-release.list && \
-    apt-get update && \
-    ACCEPT_EULA=Y apt-get install -y msodbcsql18 && \
+COPY --from=apt-keys --chmod=0644 /microsoft.asc /etc/apt/keyrings/microsoft.asc
+RUN echo "deb [arch=amd64,armhf,arm64 signed-by=/etc/apt/keyrings/microsoft.asc] https://packages.microsoft.com/debian/11/prod bullseye main" > /etc/apt/sources.list.d/mssql-release.list && \
+    apt-get -o Acquire::Retries=4 update && \
+    ACCEPT_EULA=Y apt-get -o Acquire::Retries=4 install -y msodbcsql18 && \
     rm -rf /var/lib/apt/lists/*
 
 # Use the pristine, digest-pinned Node stage so runtime installation needs no live keyservers.

@@ -169,7 +169,22 @@ COPY common/hogvm common/hogvm/
 COPY posthog posthog/
 COPY products/ products/
 COPY --from=frontend-build /code/frontend/dist /code/frontend/dist
-RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 STATIC_COLLECTION=1 DATABASE_URL='postgres:///' REDIS_URL='redis:///' python manage.py collectstatic --noinput
+# Asset packaging only. Discover the same static roots without initializing
+# database models, which import Enterprise modules absent from this FOSS tree.
+RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 STATIC_COLLECTION=1 DATABASE_URL='postgres:///' REDIS_URL='redis:///' \
+    DJANGO_SETTINGS_MODULE=posthog.settings python - collectstatic --noinput <<'PY'
+from pathlib import Path
+
+from django.apps import AppConfig
+from django.conf import settings
+from django.core.management import execute_from_command_line
+
+roots = [Path(AppConfig.create(app).path) / "static" for app in settings.INSTALLED_APPS]
+settings.STATICFILES_DIRS = [*settings.STATICFILES_DIRS, *(root for root in roots if root.is_dir())]
+settings.INSTALLED_APPS = ["django.contrib.staticfiles"]
+execute_from_command_line()
+PY
+RUN test -s /code/staticfiles/staticfiles.json
 
 
 
